@@ -916,6 +916,94 @@ describe("createApp", () => {
     }
   });
 
+  it("gates local-files endpoints behind the token when one is configured", async () => {
+    // Direct LAN bind exposes the local-files routes (disk read/write + asset
+    // serving). When a token is configured every /api endpoint must require it,
+    // not just the remote-document routes.
+    fs.writeFileSync(path.join(projectDir, "draft.md"), "# Draft\n");
+    const { app } = createApp({
+      homeDir,
+      staticDirPath: projectDir,
+      remoteDocumentToken: "secret-token",
+    });
+
+    const guardedGets = [
+      "/api/status",
+      `/api/markdown-file?projectPath=${encodeURIComponent(projectDir)}&path=draft.md`,
+      `/api/pages?projectPath=${encodeURIComponent(projectDir)}`,
+    ];
+    for (const route of guardedGets) {
+      expect((await request(app).get(route)).status).toBe(401);
+      expect(
+        (await request(app).get(route).set("Authorization", "Bearer wrong"))
+          .status,
+      ).toBe(401);
+      const ok = await request(app)
+        .get(route)
+        .set("Authorization", "Bearer secret-token");
+      expect(ok.status).toBe(200);
+    }
+
+    const putNoToken = await request(app)
+      .put("/api/markdown-file")
+      .query({ projectPath: projectDir, path: "draft.md" })
+      .send({ content: "# Edited\n", projectPath: projectDir });
+    expect(putNoToken.status).toBe(401);
+
+    const putWithToken = await request(app)
+      .put("/api/markdown-file")
+      .query({ projectPath: projectDir, path: "draft.md" })
+      .set("Authorization", "Bearer secret-token")
+      .send({ content: "# Edited\n", projectPath: projectDir });
+    expect(putWithToken.status).toBe(200);
+  });
+
+  it("accepts ?token= on header-less GET endpoints (assets) when a token is configured", async () => {
+    fs.writeFileSync(path.join(projectDir, "pic.png"), "binary");
+    const { app } = createApp({
+      homeDir,
+      staticDirPath: projectDir,
+      remoteDocumentToken: "secret-token",
+    });
+
+    const noToken = await request(app)
+      .get("/api/files")
+      .query({ projectPath: projectDir, path: "pic.png" });
+    expect(noToken.status).toBe(401);
+
+    const queryToken = await request(app).get("/api/files").query({
+      projectPath: projectDir,
+      path: "pic.png",
+      token: "secret-token",
+    });
+    expect(queryToken.status).toBe(200);
+  });
+
+  it("serves static assets without a token so the SPA can bootstrap", async () => {
+    fs.writeFileSync(path.join(projectDir, "index.html"), "<!doctype html>app");
+    const { app } = createApp({
+      homeDir,
+      staticDirPath: projectDir,
+      remoteDocumentToken: "secret-token",
+    });
+
+    const root = await request(app).get("/");
+    expect(root.status).toBe(200);
+    expect(root.text).toContain("app");
+  });
+
+  it("leaves every endpoint open when no token is configured (loopback default)", async () => {
+    fs.writeFileSync(path.join(projectDir, "draft.md"), "# Draft\n");
+    const { app } = createApp({ homeDir, staticDirPath: projectDir });
+
+    const status = await request(app).get("/api/status");
+    expect(status.status).toBe(200);
+    const file = await request(app)
+      .get("/api/markdown-file")
+      .query({ projectPath: projectDir, path: "draft.md" });
+    expect(file.status).toBe(200);
+  });
+
   it("advertises whether a remote-document token is required in /api/status", async () => {
     const noTokenApp = createApp({ homeDir, staticDirPath: projectDir });
     const noTokenStatus = await request(noTokenApp.app).get("/api/status");
@@ -928,7 +1016,9 @@ describe("createApp", () => {
       staticDirPath: projectDir,
       remoteDocumentToken: "secret-token",
     });
-    const tokenStatus = await request(tokenApp.app).get("/api/status");
+    const tokenStatus = await request(tokenApp.app)
+      .get("/api/status")
+      .set("Authorization", "Bearer secret-token");
     expect(tokenStatus.body.capabilities.remoteDocumentTokenRequired).toBe(
       true,
     );

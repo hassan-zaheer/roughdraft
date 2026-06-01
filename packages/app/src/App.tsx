@@ -44,7 +44,7 @@ import {
   DialogTrigger,
 } from "./components/ui/dialog";
 import { DocumentWorkspace } from "./DocumentWorkspace";
-import { detectBackend } from "./detect-backend";
+import { detectBackend, readToken } from "./detect-backend";
 import {
   getCommentAnchorMeasurements,
   groupCommentAnchorMeasurements,
@@ -1544,6 +1544,12 @@ export function App() {
     const sourceUrl = new URL("/api/open-requests", window.location.origin);
     if (requestedPathState.rawPath) {
       sourceUrl.searchParams.set("path", requestedPathState.rawPath);
+    }
+    // EventSource cannot set an Authorization header, so when the server is
+    // token-gated (LAN review) the token must ride in the query string.
+    const accessToken = readToken();
+    if (accessToken.length > 0) {
+      sourceUrl.searchParams.set("token", accessToken);
     }
 
     const source = new EventSource(`${sourceUrl.pathname}${sourceUrl.search}`);

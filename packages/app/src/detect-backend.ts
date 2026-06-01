@@ -16,12 +16,20 @@ export async function detectBackend(): Promise<StorageBackend> {
   }
 
   const sessionId = readSessionIdFromUrl();
-  const token = readTokenFromUrl();
+  const token = readToken();
 
   let statusPayload: StatusPayload | null = null;
 
   try {
-    const res = await fetch("/api/status");
+    // Send the token on the bootstrap status call: when the server is bound to
+    // the LAN behind a token, /api/status is gated like every other endpoint,
+    // so without this the backend could never be detected.
+    const res = await fetch(
+      "/api/status",
+      token.length > 0
+        ? { headers: { Authorization: `Bearer ${token}` } }
+        : undefined,
+    );
     if (res.ok) {
       statusPayload = (await res.json()) as StatusPayload;
     }
@@ -40,14 +48,17 @@ export async function detectBackend(): Promise<StorageBackend> {
     }
 
     if (statusPayload.backend === "local-files") {
-      return new ApiBackend({
-        kind: "local-files",
-        label: "Local files",
-        detail: statusPayload.stateless
-          ? "Open a markdown file"
-          : "Markdown file on disk",
-        projectPath: statusPayload.projectDir,
-      });
+      return new ApiBackend(
+        {
+          kind: "local-files",
+          label: "Local files",
+          detail: statusPayload.stateless
+            ? "Open a markdown file"
+            : "Markdown file on disk",
+          projectPath: statusPayload.projectDir,
+        },
+        token,
+      );
     }
   }
 
@@ -61,8 +72,39 @@ function readSessionIdFromUrl(): string | null {
   return session && session.length > 0 ? session : null;
 }
 
-function readTokenFromUrl(): string {
+const TOKEN_STORAGE_KEY = "roughdraft.token";
+
+/**
+ * Resolve the access token, preferring the URL's ?token= (the share link) and
+ * persisting it to sessionStorage. In-app navigations that drop the query
+ * string then fall back to the stored value so the session stays authorized.
+ */
+export function readToken(): string {
   if (typeof window === "undefined") return "";
-  const params = new URLSearchParams(window.location.search);
-  return params.get("token")?.trim() ?? "";
+
+  const fromUrl =
+    new URLSearchParams(window.location.search).get("token")?.trim() ?? "";
+
+  let storage: Storage | null = null;
+  try {
+    storage = window.sessionStorage;
+  } catch {
+    storage = null;
+  }
+
+  if (fromUrl.length > 0) {
+    try {
+      storage?.setItem(TOKEN_STORAGE_KEY, fromUrl);
+    } catch {
+      // sessionStorage unavailable (private mode / disabled) — token still
+      // works for this page load via the URL.
+    }
+    return fromUrl;
+  }
+
+  try {
+    return storage?.getItem(TOKEN_STORAGE_KEY)?.trim() ?? "";
+  } catch {
+    return "";
+  }
 }

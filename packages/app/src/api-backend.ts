@@ -13,9 +13,17 @@ import {
 export class ApiBackend implements StorageBackend {
   info: BackendInfo;
   canManageProjects = true;
+  private token: string;
 
-  constructor(info: BackendInfo) {
+  constructor(info: BackendInfo, token = "") {
     this.info = info;
+    this.token = token;
+  }
+
+  private authHeaders(): Record<string, string> {
+    return this.token.length > 0
+      ? { Authorization: `Bearer ${this.token}` }
+      : {};
   }
 
   private updateProjectInfo(projectPath?: string): void {
@@ -46,6 +54,7 @@ export class ApiBackend implements StorageBackend {
       this.buildUrl("/api/markdown-file", {
         path: relativePath,
       }),
+      { headers: this.authHeaders() },
     );
     if (!res.ok) {
       throw new Error(
@@ -64,7 +73,7 @@ export class ApiBackend implements StorageBackend {
       this.buildUrl("/api/markdown-file", { path: relativePath }),
       {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...this.authHeaders() },
         body: JSON.stringify({
           content,
           expectedVersion,
@@ -91,7 +100,10 @@ export class ApiBackend implements StorageBackend {
     onChange: (event: MarkdownFileChangeEvent) => void,
   ): () => void {
     const source = new EventSource(
-      this.buildUrl("/api/markdown-file/events", { path: relativePath }),
+      this.buildUrl("/api/markdown-file/events", {
+        path: relativePath,
+        ...(this.token.length > 0 ? { token: this.token } : {}),
+      }),
     );
 
     source.addEventListener("change", (event) => {
@@ -120,7 +132,7 @@ export class ApiBackend implements StorageBackend {
       this.buildUrl("/api/review-events", { path: relativePath }),
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...this.authHeaders() },
         body: JSON.stringify({
           projectPath: this.info.projectPath,
           path: relativePath,
@@ -142,6 +154,7 @@ export class ApiBackend implements StorageBackend {
   async getReviewWatchStatus(relativePath: string): Promise<ReviewWatchStatus> {
     const res = await fetch(
       this.buildUrl("/api/review-events/status", { path: relativePath }),
+      { headers: this.authHeaders() },
     );
 
     if (!res.ok) {
@@ -173,7 +186,7 @@ export class ApiBackend implements StorageBackend {
 
     const res = await fetch(this.buildUrl("/api/assets"), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...this.authHeaders() },
       body: JSON.stringify({
         filename: file.name,
         mimeType: file.type || "application/octet-stream",
@@ -188,7 +201,12 @@ export class ApiBackend implements StorageBackend {
 
   resolveFileUrl(path: string): string | null {
     const normalized = path.replace(/^\.?\//, "");
-    return this.buildUrl("/api/files", { path: normalized });
+    // <img> tags cannot send an Authorization header, so the token must ride
+    // in the query string for the server to authorize the asset request.
+    return this.buildUrl("/api/files", {
+      path: normalized,
+      ...(this.token.length > 0 ? { token: this.token } : {}),
+    });
   }
 
   async openProject(path: string): Promise<void> {

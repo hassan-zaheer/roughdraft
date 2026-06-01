@@ -72,6 +72,30 @@ If the local server is already running, you can also open a file directly by URL
 http://localhost:7373/?path=/absolute/path/to/my-essay/draft.md
 ```
 
+### Review from another machine on your LAN
+
+By default Roughdraft binds to loopback only, so it is reachable just from the
+machine it runs on. If your files and server live on a dev box (for example one
+you SSH into) but you want to review from a laptop on the same network, bind the
+server to your LAN and protect it with a token:
+
+```bash
+ROUGHDRAFT_BIND_HOST=0.0.0.0 ROUGHDRAFT_TOKEN=$(openssl rand -hex 16) roughdraft start
+```
+
+`start` prints a ready-to-open URL that includes the detected LAN address and the
+token, for example `http://192.168.1.42:7373/?token=…`. Open that URL on the
+review machine — the token authorizes that browser. `roughdraft open <file>`
+prints a per-file variant with `?path=` already filled in.
+
+The token gates **every** `/api` endpoint (file read/write and asset serving, not
+just remote-document sessions), so a non-loopback bind always requires one;
+Roughdraft refuses to start otherwise. If auto-detection picks the wrong
+interface (multiple NICs, or a VPN such as Tailscale), set
+`ROUGHDRAFT_PUBLIC_HOST` to the address reviewers should use. The token travels
+in the share link and in image/stream URLs, so treat the link as a secret and
+keep this to trusted networks.
+
 That makes an agent-friendly workflow possible:
 
 1. Your AI writes or updates markdown files on disk.

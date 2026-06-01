@@ -10,10 +10,12 @@ import {
 } from "@roughdraft/rfm";
 import express, { type Express, type Request, type Response } from "express";
 import {
+  formatHostForUrl,
   hasNonLoopbackHost,
   ROUGHDRAFT_DEFAULT_PORT,
   ROUGHDRAFT_PUBLIC_HOST,
   resolveBindHosts,
+  resolvePublicHost,
 } from "./network.js";
 import { ReviewEventQueue } from "./review-events.js";
 import { resolveUpdateStatus } from "./update-status.js";
@@ -408,7 +410,7 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   const reviewEvents = new ReviewEventQueue();
   const remoteSessions = new Map<string, RemoteSession>();
 
-  function isAuthorizedRemoteDocumentRequest(req: Request): boolean {
+  function isAuthorizedApiRequest(req: Request): boolean {
     if (!remoteDocumentToken) return true;
 
     const header =
@@ -420,21 +422,26 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       if (supplied === remoteDocumentToken) return true;
     }
 
-    const acceptsQueryToken =
+    // EventSource streams and <img> requests cannot set an Authorization
+    // header, so for exactly those header-less GET endpoints we accept the
+    // token via ?token=. Other GETs (e.g. JSON reads) must use the header, so
+    // the token is not needlessly exposed in URLs/logs.
+    const isHeaderlessGetEndpoint =
       req.method === "GET" &&
-      req.path.startsWith("/api/remote-document/") &&
-      req.path.endsWith("/events");
+      (req.path.endsWith("/events") ||
+        req.path === "/api/open-requests" ||
+        req.path === "/api/files");
     const queryToken =
-      acceptsQueryToken && typeof req.query.token === "string"
+      isHeaderlessGetEndpoint && typeof req.query.token === "string"
         ? req.query.token
         : "";
     return queryToken === remoteDocumentToken;
   }
 
-  function rejectUnauthorizedRemoteDocumentRequest(res: Response): void {
+  function rejectUnauthorizedApiRequest(res: Response): void {
     res.status(401).json({
       error:
-        "Remote document endpoints require a valid token. Set ROUGHDRAFT_TOKEN on the client; browser event streams may include ?token=... in the URL.",
+        "This Roughdraft server requires a valid token. Set ROUGHDRAFT_TOKEN on the client; browser event streams and image URLs may include ?token=... in the URL.",
     });
   }
 
@@ -452,6 +459,18 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   remoteSessionSweeper.unref?.();
 
   app.use(express.json({ limit: "50mb" }));
+
+  // When a token is configured (which createServer requires for any
+  // non-loopback bind), gate every /api/* endpoint behind it. Static SPA
+  // assets and the index.html fallback are served below and are intentionally
+  // left open so the page can load, read ?token= from the URL, and then
+  // authenticate its data calls.
+  app.use((req, res, next) => {
+    if (!remoteDocumentToken) return next();
+    if (!req.path.startsWith("/api/")) return next();
+    if (isAuthorizedApiRequest(req)) return next();
+    rejectUnauthorizedApiRequest(res);
+  });
 
   function requestedProjectPath(req: Request): string | null {
     const queryPath =
@@ -885,10 +904,6 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   });
 
   app.post("/api/remote-document", (req, res) => {
-    if (!isAuthorizedRemoteDocumentRequest(req)) {
-      rejectUnauthorizedRemoteDocumentRequest(res);
-      return;
-    }
     const payload = req.body as RemoteDocumentRegisterPayload;
     const sessionId =
       typeof payload.sessionId === "string" &&
@@ -940,10 +955,6 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   });
 
   app.get("/api/remote-document/:id", (req, res) => {
-    if (!isAuthorizedRemoteDocumentRequest(req)) {
-      rejectUnauthorizedRemoteDocumentRequest(res);
-      return;
-    }
     const session = remoteSessions.get(req.params.id);
     if (!session) {
       res.status(404).json({ error: "Remote document session not found" });
@@ -953,10 +964,6 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   });
 
   app.put("/api/remote-document/:id", (req, res) => {
-    if (!isAuthorizedRemoteDocumentRequest(req)) {
-      rejectUnauthorizedRemoteDocumentRequest(res);
-      return;
-    }
     const session = remoteSessions.get(req.params.id);
     if (!session) {
       res.status(404).json({ error: "Remote document session not found" });
@@ -1014,10 +1021,6 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   });
 
   app.get("/api/remote-document/:id/events", (req, res) => {
-    if (!isAuthorizedRemoteDocumentRequest(req)) {
-      rejectUnauthorizedRemoteDocumentRequest(res);
-      return;
-    }
     const session = remoteSessions.get(req.params.id);
     if (!session) {
       res.status(404).json({ error: "Remote document session not found" });
@@ -1298,8 +1301,22 @@ export async function createServer(
     );
   }
 
-  console.log(
-    `\n  Roughdraft running at http://${ROUGHDRAFT_PUBLIC_HOST}:${port}`,
-  );
-  console.log("  No active project is stored on the server.\n");
+  if (hasNonLoopbackHost(bindHosts)) {
+    const publicHost = resolvePublicHost(process.env, bindHosts);
+    const url = new URL(`http://${formatHostForUrl(publicHost)}:${port}`);
+    if (remoteDocumentToken.length > 0) {
+      url.searchParams.set("token", remoteDocumentToken);
+    }
+    console.log(`\n  Roughdraft running at ${url.toString()}`);
+    console.log("  Reachable on your LAN — open the URL above on the");
+    console.log("  review machine. The token authorizes that browser.");
+    console.log(
+      "  (Set ROUGHDRAFT_PUBLIC_HOST to override the detected address.)\n",
+    );
+  } else {
+    console.log(
+      `\n  Roughdraft running at http://${ROUGHDRAFT_PUBLIC_HOST}:${port}`,
+    );
+    console.log("  No active project is stored on the server.\n");
+  }
 }

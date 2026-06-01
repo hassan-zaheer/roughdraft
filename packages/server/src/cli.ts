@@ -1,19 +1,23 @@
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import {
   type RfmDiagnostic,
   validateRoughdraftMarkdown,
 } from "@roughdraft/rfm";
 import {
+  formatHostForUrl,
+  hasNonLoopbackHost,
   ROUGHDRAFT_BIND_HOST,
   ROUGHDRAFT_DEFAULT_PORT,
   ROUGHDRAFT_LOOPBACK_HOSTS,
   ROUGHDRAFT_PUBLIC_HOST,
+  resolveBindHosts,
+  resolvePublicHost,
 } from "./network.js";
 import { findAvailablePort } from "./ports.js";
 import { resolveUpdateStatus, type UpdateStatus } from "./update-status.js";
@@ -47,6 +51,13 @@ export interface RoughdraftServerState {
   pid: number;
   startedAt: string;
   url: string;
+  /**
+   * Host a LAN reviewer should open, captured at bind time. Persisted so
+   * `status`/`open` can reconstruct the shareable URL on later invocations
+   * whose shell env lacks ROUGHDRAFT_BIND_HOST (e.g. Claude Code sessions).
+   * Absent for loopback-only servers.
+   */
+  publicHost?: string;
 }
 
 interface StatusPayload {
@@ -107,6 +118,7 @@ interface EnsureRunningResult {
     tracked: boolean;
     pid: number | null;
     startedAt: string | null;
+    publicHost?: string | null;
   };
   reused: boolean;
   portChanged: boolean;
@@ -123,6 +135,7 @@ interface ReusableServer {
   tracked: boolean;
   pid: number | null;
   startedAt: string | null;
+  publicHost?: string | null;
 }
 
 type KnownCommand = (typeof KNOWN_COMMANDS)[number];
@@ -913,18 +926,26 @@ function printCommandHelp(
     log("                        opens an SSE channel, and writes save events");
     log("                        back to disk.");
     log(
-      "  ROUGHDRAFT_TOKEN      Bearer token sent on remote-document requests.",
+      "  ROUGHDRAFT_TOKEN      Bearer token gating every /api endpoint when the",
     );
-    log("                        Required when the hosted server binds to a");
-    log("                        non-loopback host. Must match the value the");
-    log("                        hosted server was started with.");
-    log("  ROUGHDRAFT_NO_OPEN    Set to 1 to suppress browser launch.");
-    log("  ROUGHDRAFT_BIND_HOST  Comma-separated bind hosts for the hosted");
     log(
-      "                        server (default: loopback). Set to 0.0.0.0 or",
+      "                        server binds to a non-loopback host. Required",
     );
-    log("                        a Tailscale interface to expose remotely.");
+    log("                        for any non-loopback bind; the review URL");
+    log("                        printed by start/open embeds it as ?token=.");
+    log("  ROUGHDRAFT_NO_OPEN    Set to 1 to suppress browser launch.");
+    log(
+      "  ROUGHDRAFT_BIND_HOST  Comma-separated bind hosts (default: loopback).",
+    );
+    log(
+      "                        Set to 0.0.0.0 to review from another machine on",
+    );
+    log(
+      "                        your LAN, or a Tailscale interface for a VPN.",
+    );
     log("                        Requires ROUGHDRAFT_TOKEN.");
+    log("  ROUGHDRAFT_PUBLIC_HOST  Host/IP advertised in printed review URLs.");
+    log("                        Overrides LAN-IP auto-detection (multi-NIC).");
     return;
   }
 
@@ -1118,6 +1139,88 @@ function getPreferredPort(env: NodeJS.ProcessEnv): number {
 
 function buildPublicBaseUrl(port: number): string {
   return `http://${ROUGHDRAFT_PUBLIC_HOST}:${port}`;
+}
+
+function readCliToken(env: NodeJS.ProcessEnv): string {
+  return typeof env.ROUGHDRAFT_TOKEN === "string"
+    ? env.ROUGHDRAFT_TOKEN.trim()
+    : "";
+}
+
+/**
+ * Authorization header the CLI must send on its own requests to a tokened
+ * server (status polling, open-requests, review watch). Empty when no token is
+ * configured, keeping loopback behavior unchanged.
+ */
+function cliAuthHeaders(env: NodeJS.ProcessEnv): Record<string, string> {
+  const token = readCliToken(env);
+  return token.length > 0 ? { Authorization: `Bearer ${token}` } : {};
+}
+
+/**
+ * Rewrite a loopback management URL into the URL a reviewer should open from
+ * another machine: swap in the detected/overridden public host and attach the
+ * token. Loopback-only deployments are returned unchanged.
+ */
+export function toDisplayUrl(env: NodeJS.ProcessEnv, url: string): string {
+  const bindHosts = resolveBindHosts(env);
+  if (!hasNonLoopbackHost(bindHosts)) return url;
+
+  const publicHost = resolvePublicHost(env, bindHosts);
+  const token = readCliToken(env);
+  try {
+    const parsed = new URL(url);
+    parsed.host = `${formatHostForUrl(publicHost)}${
+      parsed.port ? `:${parsed.port}` : ""
+    }`;
+    if (token.length > 0) {
+      parsed.searchParams.set("token", token);
+    }
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
+/**
+ * The public host to persist for a freshly bound server, or undefined when the
+ * server is loopback-only. Captured at start because that is the only moment
+ * the bind configuration is reliably in the environment.
+ */
+function resolvePersistablePublicHost(
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  const bindHosts = resolveBindHosts(env);
+  if (!hasNonLoopbackHost(bindHosts)) return undefined;
+  return resolvePublicHost(env, bindHosts);
+}
+
+/** Build the reviewer-facing URL from a persisted public host plus the token. */
+function buildShareableUrl(
+  env: NodeJS.ProcessEnv,
+  port: number,
+  publicHost: string,
+): string {
+  const url = new URL(`http://${formatHostForUrl(publicHost)}:${port}`);
+  const token = readCliToken(env);
+  if (token.length > 0) {
+    url.searchParams.set("token", token);
+  }
+  return url.toString();
+}
+
+/**
+ * Reviewer-facing URL for a server we located. Prefers the host persisted at
+ * bind time (works regardless of the current shell env); otherwise falls back
+ * to rewriting the loopback URL from the current env.
+ */
+function displayServerUrl(
+  env: NodeJS.ProcessEnv,
+  server: { port: number; url: string; publicHost?: string | null },
+): string {
+  return server.publicHost
+    ? buildShareableUrl(env, server.port, server.publicHost)
+    : toDisplayUrl(env, server.url);
 }
 
 function getDevFrontendStateFilePath(
@@ -1406,7 +1509,10 @@ async function sendOpenRequestToExistingWindow(
     const requestUrl = new URL("/api/open-request", baseUrl);
     const response = await deps.fetchImpl(requestUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...cliAuthHeaders(deps.env),
+      },
       body: JSON.stringify({ path: openPath, url: targetUrl }),
       signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
     });
@@ -1489,7 +1595,9 @@ function isValidServerState(value: unknown): value is RoughdraftServerState {
     typeof candidate.startedAt === "string" &&
     candidate.startedAt.length > 0 &&
     typeof candidate.url === "string" &&
-    candidate.url.length > 0
+    candidate.url.length > 0 &&
+    (candidate.publicHost === undefined ||
+      typeof candidate.publicHost === "string")
   );
 }
 
@@ -1570,6 +1678,7 @@ async function getStatusPayload(
       const response = await deps.fetchImpl(
         buildLoopbackUrl(host, port, STATUS_PATH),
         {
+          headers: cliAuthHeaders(deps.env),
           signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
         },
       );
@@ -1646,6 +1755,7 @@ async function resolveLiveDevFrontendBaseUrl(
     } else {
       const statusUrl = new URL("/api/status", frontendUrl);
       const response = await deps.fetchImpl(statusUrl, {
+        headers: cliAuthHeaders(deps.env),
         signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
       });
 
@@ -1736,6 +1846,7 @@ async function findReusableServer(
         tracked: true,
         pid: normalizedState.pid,
         startedAt: normalizedState.startedAt,
+        publicHost: normalizedState.publicHost ?? null,
       };
     }
 
@@ -1819,6 +1930,7 @@ export async function ensureServerRunning(
     pid: spawned.pid,
     startedAt: new Date().toISOString(),
     url: buildPublicBaseUrl(port),
+    publicHost: resolvePersistablePublicHost(deps.env),
   };
   writeServerStateToDisk(getServerStateFilePath(deps.env), state);
 
@@ -1829,6 +1941,7 @@ export async function ensureServerRunning(
       tracked: true,
       pid: state.pid,
       startedAt: state.startedAt,
+      publicHost: state.publicHost ?? null,
     },
     reused: false,
     portChanged: port !== preferredPort,
@@ -2137,7 +2250,10 @@ async function runWatch(
     new URL("/api/review-events/watch", serverUrl),
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...cliAuthHeaders(deps.env),
+      },
       body: JSON.stringify(body),
       ...(options.timeoutSeconds !== undefined
         ? { signal: AbortSignal.timeout((options.timeoutSeconds + 5) * 1000) }
@@ -2328,11 +2444,12 @@ export async function runCli(
       }
 
       if (result.reused) {
+        const displayUrl = displayServerUrl(deps.env, result.server);
         if (result.server.tracked) {
-          deps.log(`Roughdraft is already running at ${result.server.url}`);
+          deps.log(`Roughdraft is already running at ${displayUrl}`);
         } else {
           deps.log(
-            `Roughdraft is already running at ${result.server.url}, but it is not managed by ${getServerStateFilePath(deps.env)}.`,
+            `Roughdraft is already running at ${displayUrl}, but it is not managed by ${getServerStateFilePath(deps.env)}.`,
           );
         }
         return 0;
@@ -2344,7 +2461,9 @@ export async function runCli(
         );
       }
 
-      deps.log(`Roughdraft running at ${result.server.url}`);
+      deps.log(
+        `Roughdraft running at ${displayServerUrl(deps.env, result.server)}`,
+      );
       return 0;
     }
 
@@ -2394,7 +2513,9 @@ export async function runCli(
         return 0;
       }
 
-      deps.log(`Roughdraft is running at ${server.url}`);
+      deps.log(
+        `Roughdraft is running at ${displayServerUrl(deps.env, server)}`,
+      );
       if (server.tracked && server.pid !== null && server.startedAt !== null) {
         deps.log(`PID: ${server.pid}`);
         deps.log(`Started: ${server.startedAt}`);
@@ -2733,7 +2854,25 @@ export async function runCli(
         baseUrl = buildPublicBaseUrl(result.server.port);
       }
 
-      const targetUrl = buildTargetUrl(baseUrl, openPath);
+      // baseUrl stays on loopback for the CLI's own POST to /api/open-request;
+      // targetUrl is what a browser navigates to, so it must carry the public
+      // host + token when bound to the LAN. Prefer the host persisted at bind
+      // time (works even when this shell's env lacks ROUGHDRAFT_BIND_HOST);
+      // otherwise toDisplayUrl rewrites from env and is a no-op on loopback.
+      let targetUrl: string;
+      if (result?.server.publicHost) {
+        const url = new URL(
+          buildShareableUrl(
+            deps.env,
+            result.server.port,
+            result.server.publicHost,
+          ),
+        );
+        url.searchParams.set("path", openPath);
+        targetUrl = url.toString();
+      } else {
+        targetUrl = toDisplayUrl(deps.env, buildTargetUrl(baseUrl, openPath));
+      }
       let openMode: OpenMode = "disabled";
       if (!options.noOpen && deps.env.ROUGHDRAFT_NO_OPEN !== "1") {
         openMode = (await sendOpenRequestToExistingWindow(

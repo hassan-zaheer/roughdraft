@@ -101,4 +101,72 @@ describe("detectBackend", () => {
 
     expect(backend).toBeInstanceOf(LocalStorageBackend);
   });
+
+  it("sends the URL token as a bearer header on the bootstrap status call", async () => {
+    window.sessionStorage.clear();
+    window.history.replaceState(null, "", "/?token=secret-token");
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ backend: "local-files", projectDir: "/work" }),
+          { status: 200 },
+        ),
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const backend = await detectBackend();
+
+    expect(backend).toBeInstanceOf(ApiBackend);
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect((init.headers as Record<string, string>).Authorization).toBe(
+      "Bearer secret-token",
+    );
+  });
+
+  it("falls back to the stored token when a later load drops the query string", async () => {
+    window.sessionStorage.clear();
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ backend: "local-files", projectDir: "/work" }),
+          { status: 200 },
+        ),
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    // First load carries the token in the URL and persists it.
+    window.history.replaceState(null, "", "/?token=secret-token");
+    await detectBackend();
+
+    // A subsequent in-app navigation drops the query string, but the token
+    // must still authorize the session from sessionStorage.
+    window.history.replaceState(null, "", "/");
+    await detectBackend();
+
+    const [, init] = fetchMock.mock.calls.at(-1) as [string, RequestInit];
+    expect((init.headers as Record<string, string>).Authorization).toBe(
+      "Bearer secret-token",
+    );
+  });
+
+  it("sends no auth header when there is no token", async () => {
+    window.sessionStorage.clear();
+    window.history.replaceState(null, "", "/");
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ backend: "local-files", projectDir: "/work" }),
+          { status: 200 },
+        ),
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    await detectBackend();
+
+    const [, init] = fetchMock.mock.calls[0] as [
+      string,
+      RequestInit | undefined,
+    ];
+    expect(init).toBeUndefined();
+  });
 });
