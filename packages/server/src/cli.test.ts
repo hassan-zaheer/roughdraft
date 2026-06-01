@@ -11,6 +11,7 @@ import {
   ensureServerRunning,
   getServerStateFilePath,
   runCli,
+  toDisplayUrl,
 } from "./cli";
 import { createApp } from "./index";
 import { ROUGHDRAFT_DEFAULT_PORT } from "./network";
@@ -244,6 +245,51 @@ describe("cli", () => {
     expect(typeof persisted.startedAt).toBe("string");
   });
 
+  it("persists no public host for a loopback-only server", async () => {
+    const test = createTestDependencies();
+
+    await ensureServerRunning(test.deps, { projectDir });
+
+    const persisted = JSON.parse(
+      fs.readFileSync(getServerStateFilePath(test.deps.env), "utf8"),
+    ) as { publicHost?: string };
+    expect(persisted.publicHost).toBeUndefined();
+  });
+
+  it("captures the public host at start so a later token-only shell still gets the shareable LAN URL", async () => {
+    const test = createTestDependencies();
+
+    // Start like `roughdraft-lan`: bind host + public host + token present.
+    const startDeps = {
+      ...test.deps,
+      env: {
+        ...test.deps.env,
+        ROUGHDRAFT_BIND_HOST: "0.0.0.0",
+        ROUGHDRAFT_PUBLIC_HOST: "192.168.1.42",
+        ROUGHDRAFT_TOKEN: "secret-token",
+      },
+    };
+    expect(await runCli(["start"], startDeps)).toBe(0);
+
+    const persisted = JSON.parse(
+      fs.readFileSync(getServerStateFilePath(test.deps.env), "utf8"),
+    ) as { publicHost?: string };
+    expect(persisted.publicHost).toBe("192.168.1.42");
+
+    // Later invocation (e.g. a Claude Code session): only the token is in env,
+    // no ROUGHDRAFT_BIND_HOST/PUBLIC_HOST. status must still surface the LAN URL.
+    test.logs.length = 0;
+    const statusDeps = {
+      ...test.deps,
+      env: { ...test.deps.env, ROUGHDRAFT_TOKEN: "secret-token" },
+    };
+    expect(await runCli(["status"], statusDeps)).toBe(0);
+
+    const runningLine = test.logs.find((line) => line.includes("running at"));
+    expect(runningLine).toContain("http://192.168.1.42:");
+    expect(runningLine).toContain("token=secret-token");
+  });
+
   it("auto-starts from open and opens the requested markdown file URL", async () => {
     const test = createTestDependencies();
     const documentPath = path.join(projectDir, "draft.md");
@@ -400,6 +446,91 @@ describe("cli", () => {
       ),
     });
     expect(lastOpenedUrl).toBeNull();
+  });
+
+  it("authenticates its own server calls and shares a LAN URL with the token", async () => {
+    const documentPath = path.join(projectDir, "draft.md");
+    fs.writeFileSync(documentPath, "# Draft\n");
+
+    const statusAuthHeaders: Array<string | undefined> = [];
+    let openRequestAuthHeader: string | undefined;
+    let postedOpenRequest: { path?: string; url?: string } | null = null;
+
+    const readAuth = (init?: RequestInit): string | undefined => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      return headers.Authorization;
+    };
+
+    const deps = createCliDependencies({
+      env: {
+        ...process.env,
+        ROUGHDRAFT_STATE_DIR: stateDir,
+        ROUGHDRAFT_BIND_HOST: "0.0.0.0",
+        ROUGHDRAFT_PUBLIC_HOST: "192.168.1.42",
+        ROUGHDRAFT_TOKEN: "secret-token",
+      },
+      cwd: projectDir,
+      fetchImpl: async (input, init) => {
+        const url =
+          input instanceof URL
+            ? input
+            : new URL(
+                typeof input === "string" ? input : input.url,
+                "http://localhost",
+              );
+
+        if (
+          url.pathname === "/api/status" &&
+          url.port === String(ROUGHDRAFT_DEFAULT_PORT)
+        ) {
+          statusAuthHeaders.push(readAuth(init));
+          return new Response(
+            JSON.stringify({
+              backend: "local-files",
+              port: ROUGHDRAFT_DEFAULT_PORT,
+              projectDir,
+              serverRoot,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+
+        if (url.pathname === "/api/open-request" && init?.method === "POST") {
+          openRequestAuthHeader = readAuth(init);
+          postedOpenRequest = JSON.parse(String(init.body));
+          return new Response(JSON.stringify({ delivered: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+
+        throw new Error("connect ECONNREFUSED");
+      },
+      isProcessRunning: () => false,
+      stopProcess: async () => {},
+      spawnServerProcess: async () => {
+        throw new Error("should not spawn");
+      },
+      openUrl: () => "browser",
+      log: () => {},
+      error: () => {},
+    });
+
+    const exitCode = await runCli(["open", documentPath, "--no-watch"], deps);
+
+    expect(exitCode).toBe(0);
+    // The CLI reaches its own server over loopback, so status polling must
+    // carry the token or it would 401 and the CLI would never find the server.
+    expect(statusAuthHeaders.length).toBeGreaterThan(0);
+    expect(statusAuthHeaders.every((h) => h === "Bearer secret-token")).toBe(
+      true,
+    );
+    expect(openRequestAuthHeader).toBe("Bearer secret-token");
+    // The URL handed to the browser uses the LAN host and embeds the token.
+    const sharedUrl = new URL((postedOpenRequest as { url: string }).url);
+    expect(sharedUrl.hostname).toBe("192.168.1.42");
+    expect(sharedUrl.searchParams.get("path")).toBe(documentPath);
+    expect(sharedUrl.searchParams.get("token")).toBe("secret-token");
   });
 
   it("opens the default browser on macOS when Chrome is installed but not the default browser", () => {
@@ -2210,5 +2341,54 @@ describe("runCli open in remote mode", () => {
       await browserEventsReader?.cancel().catch(() => undefined);
       await remote.close();
     }
+  });
+});
+
+describe("toDisplayUrl", () => {
+  it("returns the URL unchanged for a loopback-only deployment", () => {
+    expect(toDisplayUrl({}, "http://localhost:7373/?path=%2Fa.md")).toBe(
+      "http://localhost:7373/?path=%2Fa.md",
+    );
+  });
+
+  it("swaps in the public host and appends the token when bound to the LAN", () => {
+    const result = toDisplayUrl(
+      {
+        ROUGHDRAFT_BIND_HOST: "0.0.0.0",
+        ROUGHDRAFT_PUBLIC_HOST: "192.168.1.42",
+        ROUGHDRAFT_TOKEN: "secret-token",
+      },
+      "http://localhost:7373/?path=%2Fwork%2Fa.md",
+    );
+    const parsed = new URL(result);
+    expect(parsed.hostname).toBe("192.168.1.42");
+    expect(parsed.port).toBe("7373");
+    expect(parsed.searchParams.get("path")).toBe("/work/a.md");
+    expect(parsed.searchParams.get("token")).toBe("secret-token");
+  });
+
+  it("brackets an IPv6 public host", () => {
+    const result = toDisplayUrl(
+      {
+        ROUGHDRAFT_BIND_HOST: "::",
+        ROUGHDRAFT_PUBLIC_HOST: "fe80::1",
+        ROUGHDRAFT_TOKEN: "secret-token",
+      },
+      "http://localhost:7373/?path=%2Fa.md",
+    );
+    expect(result).toContain("http://[fe80::1]:7373/");
+    expect(new URL(result).hostname).toBe("[fe80::1]");
+  });
+
+  it("omits the token when none is configured", () => {
+    const result = toDisplayUrl(
+      {
+        ROUGHDRAFT_BIND_HOST: "0.0.0.0",
+        ROUGHDRAFT_PUBLIC_HOST: "draft.lan",
+      },
+      "http://localhost:7373/?path=%2Fa.md",
+    );
+    expect(new URL(result).searchParams.get("token")).toBeNull();
+    expect(new URL(result).hostname).toBe("draft.lan");
   });
 });

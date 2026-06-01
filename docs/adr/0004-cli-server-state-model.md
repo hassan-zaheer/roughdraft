@@ -34,3 +34,16 @@ The mitigation is a shared bearer token, `ROUGHDRAFT_TOKEN`:
 - The viewerUrl printed by the CLI includes `?token=...` so the browser tab can authenticate. The frontend forwards the token as a header on fetches and as `?token=` on the EventSource.
 
 Loopback-only deployments stay back-compatible: no token required, no behavior change. The token is the contract that lets non-loopback deployments be safe; the secure-by-default startup guard is the contract that lets us ship the feature without expecting users to read documentation before exposing the endpoints.
+
+### Clarification (2026-05-31): Token gates every `/api` endpoint, not just remote-document
+
+Remote-document mode is not the only way to reach the server over a non-loopback bind. A reviewer on another LAN machine can also browse the **local-files** server directly (`http://<lan-ip>:7373/?path=…`). Those everyday endpoints — `/api/markdown-file` GET/PUT, `/api/pages`, `/api/review-*`, `/api/assets`, and `/api/files` (which serves arbitrary project files) — read and write disk, so leaving them open while the remote-document routes are gated would be an inconsistent and unsafe boundary.
+
+Therefore, when `ROUGHDRAFT_TOKEN` is set, a single middleware requires it on **all** `/api/*` requests, not just `/api/remote-document/*`. Implications:
+
+- Static SPA assets (the bundle and `index.html`) stay unauthenticated so the page can load, read `?token=` from the URL, and then authenticate its data calls. Only `/api/*` is gated.
+- The `?token=` query form is accepted on the header-less GET endpoints that need it — SSE streams (`*/events`, `/api/open-requests`) and asset URLs (`/api/files`, used by `<img>`). Other GETs must use the `Authorization: Bearer` header, so the token is not needlessly spread across URLs/logs.
+- The CLI sends the token on its own server calls too (status polling, `/api/open-request`, review watch); otherwise a tokened server would 401 its own management requests. CLI status polling stays on loopback, which a `0.0.0.0` bind still serves.
+- `start`/`open`/`status` print a shareable URL built from the detected LAN IPv4 (overridable via `ROUGHDRAFT_PUBLIC_HOST`) with the token attached.
+
+Tradeoff: the token rides in the share link, SSE URLs, and image URLs, so it can land in browser history and server logs. This is acceptable for the intended trusted-LAN/VPN scope (the same scope as remote-document mode) and is documented as such; it is not a public-internet posture.

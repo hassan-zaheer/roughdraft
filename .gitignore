@@ -16,3 +16,6 @@ sandbox
 .roughdraft-state
 /roughdraft.json
 .compound-engineering/*.local.yaml
+
+# Local working notes, plans, slog runs, screenshots
+.context/
